@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.MediaPlayer
@@ -11,7 +12,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
-import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -23,17 +23,27 @@ class MainActivity : Activity() {
     private lateinit var deviceList: TextView
     private var player: MediaPlayer? = null
     private var selectedName = "No song selected"
+    private var selectedOutput: AudioDeviceInfo? = null
+    private var bluetoothOutput: AudioDeviceInfo? = null
+    private var usbOutput: AudioDeviceInfo? = null
+
+    private val deviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = refreshDevices()
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+            if (selectedOutput != null && !selectedOutput!!.isConnectedNow()) selectedOutput = null
+            refreshDevices()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
         buildScreen()
         refreshDevices()
+        if (Build.VERSION.SDK_INT >= 23) audioManager.registerAudioDeviceCallback(deviceCallback, null)
         if (Build.VERSION.SDK_INT >= 31 &&
             checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), 41)
-        }
+        ) requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), 41)
     }
 
     private fun buildScreen() {
@@ -49,41 +59,39 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
         }
         val subtitle = TextView(this).apply {
-            text = "USB-C + Bluetooth audio device checker"
+            text = "Bluetooth + USB-C wired compatibility test"
             textSize = 14f
             setTextColor(0xFFB8C4D8.toInt())
             gravity = Gravity.CENTER
             setPadding(0, 8, 0, 28)
         }
         status = TextView(this).apply {
-            text = "Ready"
+            text = "Connect both earphones, then refresh."
             textSize = 16f
             setTextColor(0xFFFFFFFF.toInt())
             setPadding(0, 12, 0, 16)
         }
-        val choose = makeButton("Choose music file") { chooseAudio() }
-        val play = makeButton("Play") { startPlayback() }
-        val pause = makeButton("Pause") { pausePlayback() }
-        val refresh = makeButton("Refresh audio devices") { refreshDevices() }
         deviceList = TextView(this).apply {
             textSize = 15f
             setTextColor(0xFFE4EAF4.toInt())
             setPadding(0, 20, 0, 16)
         }
+        root.addView(title)
+        root.addView(subtitle)
+        root.addView(status)
+        root.addView(deviceList)
+        root.addView(makeButton("Choose music file") { chooseAudio() })
+        root.addView(makeButton("Test Bluetooth output") { selectOutput(bluetoothOutput, "Bluetooth") })
+        root.addView(makeButton("Test USB-C wired output") { selectOutput(usbOutput, "USB-C") })
+        root.addView(makeButton("Play selected output") { startPlayback() })
+        root.addView(makeButton("Pause") { pausePlayback() })
+        root.addView(makeButton("Refresh connected devices") { refreshDevices() })
         val note = TextView(this).apply {
-            text = "Important: Android/ColorOS controls audio routing. This app can detect connected outputs and play music, but it cannot force the same sound to USB-C and Bluetooth at the same time. Simultaneous playback depends on phone support."
+            text = "These buttons test each output separately. Android/ColorOS controls routing; this app cannot force simultaneous Bluetooth + USB-C playback. If ColorOS blocks two routes, an ordinary app cannot override that system restriction."
             textSize = 13f
             setTextColor(0xFFFFD28A.toInt())
             setPadding(0, 22, 0, 0)
         }
-        root.addView(title)
-        root.addView(subtitle)
-        root.addView(status)
-        root.addView(choose)
-        root.addView(play)
-        root.addView(pause)
-        root.addView(refresh)
-        root.addView(deviceList)
         root.addView(note)
         setContentView(root)
     }
@@ -116,7 +124,8 @@ class MainActivity : Activity() {
                 setDataSource(this@MainActivity, uri)
                 setOnPreparedListener {
                     selectedName = uri.lastPathSegment ?: "Selected audio"
-                    status.text = "Ready to play: $selectedName"
+                    applySelectedOutput()
+                    status.text = "Ready: $selectedName"
                 }
                 setOnCompletionListener { status.text = "Playback finished" }
                 setOnErrorListener { _, _, _ ->
@@ -129,6 +138,30 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun selectOutput(device: AudioDeviceInfo?, label: String) {
+        if (device == null || !device.isConnectedNow()) {
+            Toast.makeText(this, "$label output not detected. Connect it and refresh.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        selectedOutput = device
+        applySelectedOutput()
+        status.text = "$label selected for individual test. Choose a song and tap Play."
+    }
+
+    private fun applySelectedOutput() {
+        if (Build.VERSION.SDK_INT >= 23) {
+            try {
+                val device = selectedOutput
+                if (device != null && device.isConnectedNow()) {
+                    val accepted = player?.setPreferredDevice(device)
+                    if (accepted == false) status.text = "Phone did not accept this output route."
+                }
+            } catch (_: Exception) {
+                status.text = "This output route is not available on this phone."
+            }
+        }
+    }
+
     private fun startPlayback() {
         val current = player
         if (current == null) {
@@ -136,8 +169,9 @@ class MainActivity : Activity() {
             return
         }
         try {
+            applySelectedOutput()
             if (!current.isPlaying) current.start()
-            status.text = "Playing: $selectedName"
+            status.text = "Testing: $selectedName"
         } catch (_: Exception) {
             status.text = "Audio is still loading. Try again."
         }
@@ -152,26 +186,25 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun AudioDeviceInfo.isConnectedNow(): Boolean =
+        audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { it.id == this.id }
+
     private fun refreshDevices() {
         val devices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-        val lines = devices.map { device ->
-            val kind = when (device.type) {
-                AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE -> "USB audio"
-                AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET -> "Wired audio"
-                AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "Bluetooth audio"
-                else -> "Other output"
+        bluetoothOutput = devices.firstOrNull {
+            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+        }
+        usbOutput = devices.firstOrNull {
+            it.type == AudioDeviceInfo.TYPE_USB_HEADSET || it.type == AudioDeviceInfo.TYPE_USB_DEVICE
+        }
+        val btName = bluetoothOutput?.productName?.toString() ?: "Not connected"
+        val usbName = usbOutput?.productName?.toString() ?: "Not connected"
+        deviceList.text = "BLUETOOTH: $btName\nUSB-C WIRED: $usbName\n\n" +
+            if (bluetoothOutput != null && usbOutput != null) {
+                "Both devices are detected. Test each output separately below."
+            } else {
+                "Connect both earphones to check whether the phone detects them."
             }
-            val name = if (Build.VERSION.SDK_INT >= 31 &&
-                checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED &&
-                kind == "Bluetooth audio"
-            ) "Bluetooth device" else device.productName?.toString() ?: "Audio device"
-            "• $kind — $name"
-        }
-        deviceList.text = if (lines.isEmpty()) {
-            "No external audio output detected. Connect your earphones and refresh."
-        } else {
-            "Detected audio outputs:\n" + lines.joinToString("\n")
-        }
     }
 
     private fun releasePlayer() {
@@ -181,6 +214,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         releasePlayer()
+        if (Build.VERSION.SDK_INT >= 23) audioManager.unregisterAudioDeviceCallback(deviceCallback)
         super.onDestroy()
     }
 
